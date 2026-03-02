@@ -1,0 +1,1126 @@
+import React, { useState, useEffect, useRef } from "react";
+import { initializeApp, getApps, getApp } from "firebase/app";
+import {
+  getAuth,
+  signInAnonymously,
+  onAuthStateChanged,
+} from "firebase/auth";
+import {
+  getFirestore,
+  collection,
+  doc,
+  setDoc,
+  getDoc,
+  updateDoc,
+  onSnapshot,
+  addDoc,
+} from "firebase/firestore";
+import Head from "next/head";
+
+// ─── Firebase Config (from environment variables) ─────────────────────────────
+// Set these in your Vercel dashboard under Project → Settings → Environment Variables
+// or in a local .env.local file (see .env.local.example)
+const firebaseConfig = {
+  apiKey:            process.env.NEXT_PUBLIC_FIREBASE_API_KEY,
+  authDomain:        process.env.NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN,
+  projectId:         process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID,
+  storageBucket:     process.env.NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET,
+  messagingSenderId: process.env.NEXT_PUBLIC_FIREBASE_MESSAGING_SENDER_ID,
+  appId:             process.env.NEXT_PUBLIC_FIREBASE_APP_ID,
+};
+
+// App ID used as a Firestore namespace — set via env var or falls back to project ID
+const APP_ID = process.env.NEXT_PUBLIC_APP_ID || firebaseConfig.projectId || "napa-cup";
+
+// Guard: only initialise Firebase when all required config values are present
+const configReady =
+  firebaseConfig.apiKey &&
+  firebaseConfig.projectId &&
+  firebaseConfig.appId;
+
+const app = configReady
+  ? !getApps().length
+    ? initializeApp(firebaseConfig)
+    : getApp()
+  : null;
+
+const auth = app ? getAuth(app) : null;
+const db   = app ? getFirestore(app) : null;
+
+// ─── Constants ────────────────────────────────────────────────────────────────
+const NAV = [
+  { id: "HOME",    icon: "🏠", label: "Home"    },
+  { id: "FIELD",   icon: "⚽", label: "The Field"},
+  { id: "LAB",     icon: "🔬", label: "The Lab"  },
+  { id: "ARENA",   icon: "🏟️", label: "Arena"   },
+  { id: "CABINET", icon: "🏆", label: "Cabinet"  },
+];
+
+const MATCHES = [
+  { id: 1, home: "Brazil",  away: "France",    homeFlag: "🇧🇷", awayFlag: "🇫🇷", time: "19:00", stage: "QF", homeOdds: 2.1, drawOdds: 3.4, awayOdds: 3.1 },
+  { id: 2, home: "Germany", away: "Argentina", homeFlag: "🇩🇪", awayFlag: "🇦🇷", time: "21:30", stage: "QF", homeOdds: 2.8, drawOdds: 3.1, awayOdds: 2.5 },
+];
+
+// ─── Helpers ──────────────────────────────────────────────────────────────────
+const clamp    = (val, min, max) => Math.min(max, Math.max(min, val));
+const vibrate  = (pattern = 50) => {
+  if (typeof navigator !== "undefined" && navigator.vibrate) navigator.vibrate(pattern);
+};
+
+// ─── UI Components ────────────────────────────────────────────────────────────
+const Card = ({ children, className = "", style = {}, onClick }) => (
+  <div
+    onClick={onClick}
+    style={style}
+    className={`glass-card p-5 ${onClick ? "cursor-pointer hover:bg-white/10 active:scale-[0.98] transition-all" : ""} ${className}`}
+  >
+    {children}
+  </div>
+);
+
+const Badge = ({ text, color = "#C9A227", bg = "rgba(201,162,39,0.15)", className = "" }) => (
+  <span
+    className={`px-2.5 py-1 rounded-md text-[11px] font-bold font-rajdhani tracking-wider ${className}`}
+    style={{ background: bg, color }}
+  >
+    {text}
+  </span>
+);
+
+// ─── Misconfiguration Warning ─────────────────────────────────────────────────
+function MissingConfigScreen() {
+  return (
+    <div className="min-h-screen flex flex-col items-center justify-center bg-[#07111F] p-8 text-center">
+      <div className="text-6xl mb-4">⚙️</div>
+      <h1 className="font-bebas text-4xl text-[#C9A227] tracking-widest mb-3">FIREBASE NOT CONFIGURED</h1>
+      <p className="text-gray-400 text-sm leading-relaxed max-w-sm">
+        Please add your Firebase credentials as environment variables.
+        Copy <code className="text-[#00FF87]">.env.local.example</code> to{" "}
+        <code className="text-[#00FF87]">.env.local</code> and fill in your values,
+        or set them in your Vercel project settings.
+      </p>
+      <div className="mt-6 text-left bg-white/5 border border-white/10 rounded-xl p-4 text-xs font-mono text-gray-300 w-full max-w-sm space-y-1">
+        <div>NEXT_PUBLIC_FIREBASE_API_KEY=…</div>
+        <div>NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN=…</div>
+        <div>NEXT_PUBLIC_FIREBASE_PROJECT_ID=…</div>
+        <div>NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET=…</div>
+        <div>NEXT_PUBLIC_FIREBASE_MESSAGING_SENDER_ID=…</div>
+        <div>NEXT_PUBLIC_FIREBASE_APP_ID=…</div>
+      </div>
+    </div>
+  );
+}
+
+// ─── Loading Screen ───────────────────────────────────────────────────────────
+const LoadingScreen = () => (
+  <div className="min-h-screen flex flex-col items-center justify-center bg-[#07111F]">
+    <div className="text-4xl animate-bounce mb-4">⚽</div>
+    <div className="font-bebas text-2xl tracking-widest text-[#C9A227]">WARMING UP...</div>
+  </div>
+);
+
+// ─── SCREEN: REGISTRATION ─────────────────────────────────────────────────────
+function RegisterScreen({ user }) {
+  const [formData, setFormData] = useState({ name: "", mobile: "", location: "" });
+  const [loading, setLoading]   = useState(false);
+
+  const handleSubmit = async (e) => {
+    e.preventDefault();
+    if (!formData.name || !formData.mobile || !formData.location) return;
+    setLoading(true);
+    try {
+      await setDoc(doc(db, "artifacts", APP_ID, "public", "data", "users", user.uid), {
+        uid: user.uid,
+        ...formData,
+        points: 1000,
+        friends: [],
+        createdAt: Date.now(),
+      });
+    } catch (err) {
+      console.error(err);
+      setLoading(false);
+    }
+  };
+
+  return (
+    <div className="min-h-screen flex flex-col bg-gradient-to-b from-[#0A1628] to-[#07111F] p-6 justify-center">
+      <div className="text-center mb-8">
+        <h1 className="font-bebas text-6xl text-[#C9A227] tracking-wider mb-2">NAPA CUP</h1>
+        <p className="text-gray-400 text-sm font-rajdhani tracking-widest">CLINICIAN REGISTRATION</p>
+      </div>
+
+      <Card className="border-[#C9A227]/30 shadow-[0_0_30px_rgba(201,162,39,0.1)]">
+        <form onSubmit={handleSubmit} className="space-y-4">
+          {[
+            { label: "FULL NAME (DR.)",     key: "name",     type: "text", placeholder: "e.g. Dr. Sarah Khan"         },
+            { label: "MOBILE NUMBER",       key: "mobile",   type: "tel",  placeholder: "e.g. +8801…"                 },
+            { label: "LOCATION / HOSPITAL", key: "location", type: "text", placeholder: "e.g. Dhaka Medical College"  },
+          ].map(({ label, key, type, placeholder }) => (
+            <div key={key}>
+              <label className="block text-xs text-gray-400 font-bold tracking-widest mb-1.5">{label}</label>
+              <input
+                type={type} required value={formData[key]}
+                onChange={(e) => setFormData({ ...formData, [key]: e.target.value })}
+                className="w-full bg-black/30 border border-white/10 rounded-xl px-4 py-3 text-white focus:outline-none focus:border-[#C9A227] transition-colors"
+                placeholder={placeholder}
+              />
+            </div>
+          ))}
+          <button
+            type="submit" disabled={loading}
+            className="w-full py-4 mt-2 bg-gradient-to-r from-[#1A3C6E] to-[#2E5FA3] rounded-xl font-bebas text-2xl tracking-widest text-white active:scale-95 transition-transform"
+          >
+            {loading ? "REGISTERING..." : "ENTER TOURNAMENT (+1000 PTS)"}
+          </button>
+        </form>
+      </Card>
+    </div>
+  );
+}
+
+// ─── SCREEN: HOME ─────────────────────────────────────────────────────────────
+function HomeScreen({ profile, addPoints, pressureLevel, setPressureLevel, napaBoostActive, setNapaBoostActive }) {
+  const [predictions, setPredictions] = useState({});
+  const [submitted,   setSubmitted]   = useState({});
+  const points        = profile.points || 0;
+  const isHighPressure = pressureLevel > 60;
+
+  const handlePredict = (matchId, outcome) => {
+    vibrate(30);
+    setPredictions((p) => ({ ...p, [matchId]: { ...p[matchId], outcome } }));
+  };
+
+  const handleSubmit = (matchId) => {
+    if (!predictions[matchId]?.outcome) return;
+    vibrate([50, 50, 50]);
+    setSubmitted((s) => ({ ...s, [matchId]: true }));
+    addPoints(10);
+  };
+
+  return (
+    <div className="p-4 max-w-md mx-auto w-full pb-24" style={{ animation: "fadeIn 0.3s ease" }}>
+      <div className="flex justify-between items-start mb-6">
+        <div>
+          <h1 className="font-bebas text-5xl leading-none tracking-wide text-white">HOME</h1>
+          <h2 className="font-bebas text-lg text-[#C9A227] tracking-[0.2em] mt-1">
+            WELCOME, {profile.name?.split(" ")[0]}
+          </h2>
+        </div>
+        <div className="text-right">
+          <div className="text-xs text-gray-400 font-semibold tracking-wider">YOUR PTS</div>
+          <div className="font-bebas text-4xl text-[#00FF87]">{points.toLocaleString()}</div>
+        </div>
+      </div>
+
+      <div className="grid grid-cols-2 gap-3 mb-6">
+        {/* Reward Progress */}
+        <Card className="flex flex-col justify-center">
+          <div className="text-xs text-gray-400 font-bold tracking-wider mb-1">REWARD PROGRESS</div>
+          <div className="font-bebas text-3xl text-white leading-none">{points % 500} / 500</div>
+          <div className="mt-2 h-1.5 bg-[#1A2840] rounded-full overflow-hidden">
+            <div
+              className="h-full bg-gradient-to-r from-[#00FF87] to-[#C9A227] transition-all duration-500"
+              style={{ width: `${((points % 500) / 500) * 100}%` }}
+            />
+          </div>
+        </Card>
+
+        {/* Pressure Gauge */}
+        <Card
+          className={`flex flex-col justify-center border transition-all duration-300 ${
+            isHighPressure ? "border-[#FF3D3D]/50 bg-[#FF3D3D]/5" : "border-[#C9A227]/20"
+          }`}
+          style={{ animation: isHighPressure ? "pressureShake 0.4s infinite" : "none" }}
+        >
+          <div className={`text-xs font-bold tracking-wider mb-1 ${isHighPressure ? "text-[#FF3D3D]" : "text-gray-400"}`}>
+            {isHighPressure ? "⚠️ HIGH PRESSURE" : "PRESSURE GAUGE"}
+          </div>
+          <div className={`font-bebas text-3xl leading-none ${isHighPressure ? "text-[#FF3D3D]" : "text-white"}`}>
+            {pressureLevel}%
+          </div>
+          <div className="mt-2 h-1.5 bg-[#1A2840] rounded-full overflow-hidden relative">
+            <div
+              className={`absolute top-0 bottom-0 left-0 transition-all duration-500 ${
+                isHighPressure ? "bg-gradient-to-r from-[#FF6B6B] to-[#FF3D3D]" : "bg-gradient-to-r from-[#00FF87] to-[#FFD700]"
+              }`}
+              style={{ width: `${pressureLevel}%` }}
+            />
+          </div>
+          {pressureLevel >= 40 && (
+            <button
+              onClick={() => {
+                vibrate(100);
+                setPressureLevel(0);
+                setNapaBoostActive(true);
+                setTimeout(() => setNapaBoostActive(false), 10000);
+              }}
+              className="mt-3 w-full py-1.5 bg-gradient-to-r from-[#C9A227] to-[#FFD700] rounded-lg text-black font-rajdhani font-bold text-xs shadow-[0_0_15px_rgba(201,162,39,0.4)] active:scale-95 transition-transform"
+            >
+              💊 USE NAPA RAPID
+            </button>
+          )}
+        </Card>
+      </div>
+
+      {napaBoostActive && (
+        <div className="bg-gradient-to-r from-[#C9A227]/20 to-[#00FF87]/10 border border-[#C9A227] rounded-xl p-3 mb-5 flex items-center gap-3" style={{ animation: "pulse 2s infinite" }}>
+          <span className="text-2xl">⚡</span>
+          <div>
+            <div className="font-bold text-[#FFD700] text-sm">NAPA RAPID ACTIVE!</div>
+            <div className="text-xs text-gray-300">Pressure reset · Enhanced performance</div>
+          </div>
+        </div>
+      )}
+
+      <h3 className="font-bebas text-2xl tracking-widest text-[#C9A227] mb-3">TODAY'S MATCHES</h3>
+      <div className="space-y-3 mb-6">
+        {MATCHES.map((match) => (
+          <Card key={match.id} className="relative overflow-hidden">
+            <div className="flex justify-between items-center mb-4">
+              <Badge text={`${match.stage} STAGE`} />
+              <span className="text-xs text-gray-400 font-medium">🕐 {match.time}</span>
+            </div>
+
+            <div className="flex justify-between items-center mb-5 px-2">
+              {[
+                { flag: match.homeFlag, name: match.home, odds: match.homeOdds },
+                null,
+                { flag: match.awayFlag, name: match.away, odds: match.awayOdds },
+              ].map((team, i) =>
+                team ? (
+                  <div key={i} className="text-center flex-1">
+                    <div className="text-4xl mb-1 drop-shadow-lg">{team.flag}</div>
+                    <div className="font-bold text-sm">{team.name}</div>
+                    <div className="text-[10px] text-[#C9A227] mt-1">{team.odds}x</div>
+                  </div>
+                ) : (
+                  <div key={i} className="font-bebas text-3xl text-gray-500 px-4">VS</div>
+                )
+              )}
+            </div>
+
+            {!submitted[match.id] ? (
+              <div className="space-y-3">
+                <div className="grid grid-cols-3 gap-2">
+                  {["home", "draw", "away"].map((o) => (
+                    <button
+                      key={o} onClick={() => handlePredict(match.id, o)}
+                      className={`py-2 rounded-lg border text-xs font-rajdhani font-bold transition-all ${
+                        predictions[match.id]?.outcome === o
+                          ? "border-[#C9A227] bg-[#C9A227]/20 text-[#FFD700]"
+                          : "border-white/10 bg-white/5 text-gray-400 hover:bg-white/10"
+                      }`}
+                    >
+                      {o === "home" ? match.home : o === "away" ? match.away : "DRAW"}
+                    </button>
+                  ))}
+                </div>
+                <button
+                  onClick={() => handleSubmit(match.id)}
+                  disabled={!predictions[match.id]?.outcome}
+                  className={`w-full py-3 rounded-xl font-rajdhani font-bold text-sm tracking-wider transition-all ${
+                    predictions[match.id]?.outcome
+                      ? "bg-gradient-to-r from-[#1A3C6E] to-[#2E5FA3] text-white shadow-lg active:scale-95"
+                      : "bg-white/5 text-gray-500 cursor-not-allowed"
+                  }`}
+                >
+                  LOCK PREDICTION (+10 PTS)
+                </button>
+              </div>
+            ) : (
+              <div className="text-center py-2 bg-[#00FF87]/10 border border-[#00FF87]/30 rounded-xl text-[#00FF87] font-rajdhani font-bold tracking-wider">
+                ✅ LOCKED — {predictions[match.id]?.outcome?.toUpperCase()}
+              </div>
+            )}
+          </Card>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+// ─── SCREEN: ARENA ────────────────────────────────────────────────────────────
+function ArenaScreen({ user, profile, allUsers, allChallenges, setChallengeCtx }) {
+  const [activeTab, setActiveTab] = useState("CHALLENGES");
+  const [betModal,  setBetModal]  = useState(null);
+  const [betAmount, setBetAmount] = useState(50);
+
+  const friends  = allUsers.filter((u) => profile.friends?.includes(u.uid));
+  const globalUsers = allUsers.filter((u) => u.uid !== user.uid && !profile.friends?.includes(u.uid));
+
+  const incomingChallenges = allChallenges.filter((c) => c.targetId === user.uid && c.status === "pending");
+  const outgoingChallenges = allChallenges.filter((c) => c.challengerId === user.uid && c.status === "pending");
+  const history = allChallenges
+    .filter((c) => (c.challengerId === user.uid || c.targetId === user.uid) && c.status === "completed")
+    .sort((a, b) => b.timestamp - a.timestamp);
+
+  const handleAddFriend = async (targetId) => {
+    vibrate(20);
+    const newFriends = [...(profile.friends || []), targetId];
+    await updateDoc(doc(db, "artifacts", APP_ID, "public", "data", "users", user.uid), { friends: newFriends });
+  };
+
+  const handleStartChallenge = (targetUser) => {
+    if (betAmount > profile.points || betAmount <= 0) return;
+    vibrate([50, 50]);
+    setChallengeCtx({ mode: "create", targetUser, bet: Number(betAmount) });
+  };
+
+  const handleAcceptChallenge = (challenge) => {
+    if (challenge.bet > profile.points) return;
+    vibrate([50, 50]);
+    setChallengeCtx({ mode: "respond", challenge });
+  };
+
+  return (
+    <div className="p-4 max-w-md mx-auto w-full pb-24" style={{ animation: "fadeIn 0.3s ease" }}>
+      <h1 className="font-bebas text-5xl leading-none tracking-wide text-white mb-2">ARENA</h1>
+      <p className="text-xs text-gray-400 font-rajdhani tracking-widest mb-6">MULTIPLAYER BETTING & FRIENDS</p>
+
+      {/* Tabs */}
+      <div className="flex gap-2 mb-6 bg-white/5 p-1 rounded-xl">
+        {["CHALLENGES", "FRIENDS", "GLOBAL"].map((t) => (
+          <button
+            key={t} onClick={() => { vibrate(10); setActiveTab(t); }}
+            className={`flex-1 py-2 rounded-lg text-xs font-bold font-rajdhani tracking-wider transition-all ${
+              activeTab === t ? "bg-[#C9A227] text-black shadow-md" : "text-gray-400 hover:text-white"
+            }`}
+          >
+            {t} {t === "CHALLENGES" && incomingChallenges.length > 0 && `(${incomingChallenges.length})`}
+          </button>
+        ))}
+      </div>
+
+      {/* CHALLENGES */}
+      {activeTab === "CHALLENGES" && (
+        <div className="space-y-6">
+          {incomingChallenges.length > 0 && (
+            <div>
+              <h3 className="text-xs font-bold text-[#FF3D3D] tracking-widest mb-3">⚠️ INCOMING CHALLENGES</h3>
+              <div className="space-y-3">
+                {incomingChallenges.map((c) => (
+                  <Card key={c.id} className="border-[#FF3D3D]/40 bg-[#FF3D3D]/5">
+                    <div className="flex justify-between items-center mb-3">
+                      <div>
+                        <div className="font-bold text-white text-sm">Vs. {c.challengerName}</div>
+                        <div className="text-xs text-gray-400">Target Score: {c.challengerScore} / 5</div>
+                      </div>
+                      <div className="text-right">
+                        <div className="text-[10px] text-gray-400 font-bold tracking-widest">WAGER</div>
+                        <div className="font-bebas text-2xl text-[#C9A227]">{c.bet} PTS</div>
+                      </div>
+                    </div>
+                    {profile.points >= c.bet ? (
+                      <button
+                        onClick={() => handleAcceptChallenge(c)}
+                        className="w-full py-2.5 bg-gradient-to-r from-[#C9A227] to-[#FFD700] rounded-lg text-black font-rajdhani font-bold text-sm shadow-[0_0_15px_rgba(201,162,39,0.3)] active:scale-95 transition-transform"
+                      >
+                        MATCH BET & PLAY
+                      </button>
+                    ) : (
+                      <div className="text-center text-xs text-[#FF3D3D] font-bold py-2 bg-black/20 rounded-lg">
+                        NOT ENOUGH POINTS TO ACCEPT
+                      </div>
+                    )}
+                  </Card>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {outgoingChallenges.length > 0 && (
+            <div>
+              <h3 className="text-xs font-bold text-[#C9A227] tracking-widest mb-3">WAITING FOR OPPONENT</h3>
+              <div className="space-y-3">
+                {outgoingChallenges.map((c) => (
+                  <Card key={c.id} className="opacity-70 border-dashed">
+                    <div className="flex justify-between items-center">
+                      <div>
+                        <div className="font-bold text-white text-sm">Challenge sent to {c.targetName}</div>
+                        <div className="text-xs text-gray-400">Your Score: {c.challengerScore}/5</div>
+                      </div>
+                      <div className="font-bebas text-2xl text-[#C9A227]">{c.bet} PTS</div>
+                    </div>
+                  </Card>
+                ))}
+              </div>
+            </div>
+          )}
+
+          <div>
+            <h3 className="text-xs font-bold text-gray-400 tracking-widest mb-3">RECENT HISTORY</h3>
+            {history.length === 0 ? (
+              <div className="text-sm text-gray-500 italic">No matches played yet.</div>
+            ) : (
+              <div className="space-y-2">
+                {history.slice(0, 5).map((c) => {
+                  const isChallenger = c.challengerId === user.uid;
+                  const myScore  = isChallenger ? c.challengerScore : c.targetScore;
+                  const oppScore = isChallenger ? c.targetScore     : c.challengerScore;
+                  const oppName  = isChallenger ? c.targetName      : c.challengerName;
+                  const isWin = c.winnerId === user.uid;
+                  const isTie = c.winnerId === "tie";
+
+                  return (
+                    <div
+                      key={c.id}
+                      className={`p-3 rounded-xl border flex justify-between items-center ${
+                        isWin ? "bg-[#00FF87]/10 border-[#00FF87]/30"
+                          : isTie ? "bg-white/5 border-white/20"
+                          : "bg-[#FF3D3D]/10 border-[#FF3D3D]/30"
+                      }`}
+                    >
+                      <div>
+                        <div className="font-bold text-sm">vs {oppName}</div>
+                        <div className="text-xs text-gray-400">{myScore} - {oppScore}</div>
+                      </div>
+                      <div className={`font-bebas text-xl ${isWin ? "text-[#00FF87]" : isTie ? "text-gray-400" : "text-[#FF3D3D]"}`}>
+                        {isWin ? `+${c.bet}` : isTie ? "DRAW" : `-${c.bet}`}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* FRIENDS */}
+      {activeTab === "FRIENDS" && (
+        <div className="space-y-3">
+          {friends.length === 0 ? (
+            <div className="text-sm text-gray-500 italic">No friends added yet. Go to Global to find colleagues.</div>
+          ) : (
+            friends.map((f) => (
+              <Card key={f.uid} className="flex items-center justify-between p-4">
+                <div className="flex items-center gap-3">
+                  <div className="w-10 h-10 rounded-full bg-gradient-to-br from-[#1A3C6E] to-[#C9A227] flex items-center justify-center font-bebas text-lg shadow-inner">
+                    {f.name.charAt(0)}
+                  </div>
+                  <div>
+                    <div className="font-bold text-sm text-white">{f.name}</div>
+                    <div className="text-[10px] text-gray-400">{f.location} · {f.points} pts</div>
+                  </div>
+                </div>
+                <button
+                  onClick={() => { vibrate(10); setBetModal(f); setBetAmount(50); }}
+                  className="px-4 py-2 rounded-lg bg-white/10 text-[#C9A227] font-rajdhani font-bold text-xs hover:bg-white/20 active:scale-95 transition-all"
+                >
+                  ⚔️ CHALLENGE
+                </button>
+              </Card>
+            ))
+          )}
+        </div>
+      )}
+
+      {/* GLOBAL */}
+      {activeTab === "GLOBAL" && (
+        <div className="space-y-3">
+          {globalUsers.map((u) => (
+            <Card key={u.uid} className="flex items-center justify-between p-4">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-full bg-[#1A2840] border border-white/10 flex items-center justify-center font-bebas text-lg">
+                  {u.name.charAt(0)}
+                </div>
+                <div>
+                  <div className="font-bold text-sm text-white">{u.name}</div>
+                  <div className="text-[10px] text-gray-400">{u.location}</div>
+                </div>
+              </div>
+              <button
+                onClick={() => handleAddFriend(u.uid)}
+                className="px-4 py-2 rounded-lg bg-[#00FF87]/20 text-[#00FF87] font-rajdhani font-bold text-xs active:scale-95 transition-all"
+              >
+                + ADD
+              </button>
+            </Card>
+          ))}
+        </div>
+      )}
+
+      {/* Bet Modal */}
+      {betModal && (
+        <div className="fixed inset-0 bg-black/80 backdrop-blur-sm z-50 flex items-center justify-center p-4" style={{ animation: "fadeIn 0.2s ease" }}>
+          <Card className="w-full max-w-sm bg-[#0A1628] border-[#C9A227]/50 shadow-[0_10px_40px_rgba(0,0,0,0.5)]">
+            <div className="text-center mb-6">
+              <div className="text-4xl mb-2">⚔️</div>
+              <h2 className="font-bebas text-3xl text-white tracking-widest">WAGER SETTINGS</h2>
+              <p className="text-sm text-gray-400">Challenge {betModal.name}</p>
+            </div>
+            <div className="mb-6">
+              <label className="block text-xs text-gray-400 font-bold tracking-widest mb-2 text-center">BET AMOUNT (PTS)</label>
+              <div className="flex items-center justify-center gap-4">
+                <button onClick={() => setBetAmount(Math.max(10, betAmount - 10))} className="w-10 h-10 rounded-full bg-white/10 text-xl font-bold active:scale-90 transition-transform">-</button>
+                <input
+                  type="number" value={betAmount}
+                  onChange={(e) => setBetAmount(Number(e.target.value))}
+                  className="w-24 bg-transparent border-b-2 border-[#C9A227] text-center font-bebas text-4xl text-[#C9A227] focus:outline-none"
+                />
+                <button onClick={() => setBetAmount(Math.min(profile.points, betAmount + 10))} className="w-10 h-10 rounded-full bg-white/10 text-xl font-bold active:scale-90 transition-transform">+</button>
+              </div>
+              {betAmount > profile.points && (
+                <div className="text-center text-[#FF3D3D] text-xs font-bold mt-2">Exceeds your balance!</div>
+              )}
+            </div>
+            <div className="flex gap-3">
+              <button onClick={() => setBetModal(null)} className="flex-1 py-3 rounded-xl font-rajdhani font-bold bg-white/5 text-gray-300 active:scale-95">CANCEL</button>
+              <button
+                onClick={() => { handleStartChallenge(betModal); setBetModal(null); }}
+                disabled={betAmount > profile.points || betAmount <= 0}
+                className="flex-1 py-3 rounded-xl font-rajdhani font-bold bg-gradient-to-r from-[#1A3C6E] to-[#2E5FA3] text-white disabled:opacity-50 active:scale-95 transition-transform shadow-lg"
+              >
+                PROCEED
+              </button>
+            </div>
+          </Card>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ─── SCREEN: THE FIELD ────────────────────────────────────────────────────────
+function FieldScreen({ addPoints, pressureLevel, setPressureLevel, napaBoostActive, challengeCtx, handleChallengeCompletion, cancelChallenge }) {
+  const [shots,             setShots]             = useState(5);
+  const [score,             setScore]             = useState(0);
+  const [consecutiveMisses, setConsecutiveMisses] = useState(0);
+  const [gkPos,             setGkPos]             = useState(50);
+  const [phase,             setPhase]             = useState("idle");
+  const [lastResult,        setLastResult]        = useState(null);
+  const [dragStart,         setDragStart]         = useState(null);
+  const [currentAim,        setCurrentAim]        = useState({ x: 50, y: 50 });
+  const [ballPos,           setBallPos]           = useState({ x: 50, y: 15, scale: 1 });
+
+  const fieldRef    = useRef();
+  const isChallenge = !!challengeCtx;
+
+  // GK Movement
+  useEffect(() => {
+    if (["gameover", "shooting", "result", "processing"].includes(phase)) return;
+    const speedMult = napaBoostActive ? 0.3 : 1 + pressureLevel / 100;
+    const range     = clamp(25 * speedMult, 15, 45);
+    const delay     = napaBoostActive ? 1200 : clamp(800 - pressureLevel * 5, 300, 800);
+
+    const interval = setInterval(() => {
+      let target = 50 + (Math.random() - 0.5) * range * 2;
+      if (phase === "aiming") target = currentAim.x + (Math.random() - 0.5) * 20;
+      setGkPos(clamp(target, 10, 90));
+    }, delay);
+
+    return () => clearInterval(interval);
+  }, [phase, pressureLevel, napaBoostActive, currentAim]);
+
+  const handleInputStart = (clientX, clientY) => {
+    if (phase !== "idle") return;
+    const rect = fieldRef.current.getBoundingClientRect();
+    setDragStart({ x: clientX, y: clientY, rect });
+    setPhase("aiming");
+    vibrate(10);
+  };
+
+  const handleInputMove = (clientX, clientY) => {
+    if (phase !== "aiming" || !dragStart) return;
+    const dx   = clientX - dragStart.x;
+    const dy   = dragStart.y - clientY;
+    const aimX = clamp(50 + (dx / dragStart.rect.width)  * 150, 0,  100);
+    const aimY = clamp(15 + (dy / dragStart.rect.height) * 150, 15, 100);
+    setCurrentAim({ x: aimX, y: aimY });
+  };
+
+  const handleInputEnd = () => {
+    if (phase !== "aiming") return;
+    if (currentAim.y > 40) shootBall();
+    else { setPhase("idle"); setCurrentAim({ x: 50, y: 50 }); setDragStart(null); }
+  };
+
+  const shootBall = () => {
+    setPhase("shooting");
+    vibrate(40);
+    setBallPos({ x: currentAim.x, y: currentAim.y, scale: 0.4 });
+    setTimeout(evaluateShot, 450);
+  };
+
+  const evaluateShot = () => {
+    const isTargetingGoal = currentAim.x > 20 && currentAim.x < 80 && currentAim.y > 60 && currentAim.y < 90;
+    const isSaved         = currentAim.x > (gkPos - 8) && currentAim.x < (gkPos + 8) && isTargetingGoal;
+
+    let result = "miss";
+    if (isTargetingGoal && !isSaved) result = "goal";
+    if (isTargetingGoal &&  isSaved) result = "save";
+    if (result === "goal" && pressureLevel > 70 && Math.random() < 0.25 && !napaBoostActive) result = "save";
+
+    setLastResult(result);
+    setPhase("result");
+
+    let newScore = score;
+    if (result === "goal") {
+      vibrate([50, 50, 100]);
+      newScore += 1;
+      setScore(newScore);
+      setConsecutiveMisses(0);
+      setPressureLevel((p) => Math.max(0, p - 15));
+    } else {
+      vibrate([100]);
+      const newMisses = consecutiveMisses + 1;
+      setConsecutiveMisses(newMisses);
+      if (newMisses >= 2) setPressureLevel((p) => Math.min(100, p + 25));
+    }
+
+    const newShots = shots - 1;
+    setShots(newShots);
+
+    setTimeout(() => {
+      if (newShots <= 0) {
+        setPhase("gameover");
+      } else {
+        setPhase("idle"); setLastResult(null);
+        setCurrentAim({ x: 50, y: 50 }); setBallPos({ x: 50, y: 15, scale: 1 }); setDragStart(null);
+      }
+    }, 1500);
+  };
+
+  const triggerCompletion = async () => {
+    setPhase("processing");
+    if (isChallenge) {
+      await handleChallengeCompletion(score);
+    } else {
+      await addPoints(score * 10);
+      vibrate();
+      setShots(5); setScore(0); setConsecutiveMisses(0);
+      setPressureLevel((p) => Math.max(0, p - 20));
+      setPhase("idle"); setLastResult(null); setBallPos({ x: 50, y: 15, scale: 1 });
+    }
+  };
+
+  return (
+    <div className="p-4 max-w-md mx-auto w-full pb-24 flex flex-col min-h-screen" style={{ animation: "fadeIn 0.3s ease" }}>
+      <div className="flex justify-between items-center mb-4">
+        <div>
+          <h1 className="font-bebas text-4xl tracking-widest text-white leading-none">THE FIELD</h1>
+          {isChallenge && (
+            <div className="text-xs font-rajdhani text-[#FFD700] tracking-widest mt-1">
+              CHALLENGE MODE: WAGER {challengeCtx.bet} PTS
+            </div>
+          )}
+        </div>
+        {napaBoostActive && <Badge text="💊 RAPID ACTIVE" color="#000" bg="#00FF87" />}
+        {isChallenge && phase === "idle" && shots === 5 && (
+          <button onClick={cancelChallenge} className="text-xs text-gray-400 underline">Cancel</button>
+        )}
+      </div>
+
+      <div className="grid grid-cols-4 gap-2 mb-6">
+        {[
+          { l: "SHOTS",    v: shots,                c: "text-white"   },
+          { l: "GOALS",    v: score,                c: "text-[#00FF87]" },
+          { l: "PRESSURE", v: `${pressureLevel}%`,  c: pressureLevel > 60 ? "text-[#FF3D3D]" : "text-[#C9A227]" },
+          { l: "COMBO",    v: `x${Math.max(1, score - consecutiveMisses)}`, c: "text-[#C9A227]" },
+        ].map((item) => (
+          <div key={item.l} className="bg-white/5 border border-white/10 rounded-xl p-2 text-center backdrop-blur-sm">
+            <div className="text-[9px] text-gray-400 font-bold tracking-widest mb-1">{item.l}</div>
+            <div className={`font-bebas text-2xl leading-none ${item.c}`}>{item.v}</div>
+          </div>
+        ))}
+      </div>
+
+      <div
+        ref={fieldRef}
+        className={`relative w-full rounded-2xl overflow-hidden touch-none select-none border-2 transition-colors duration-300 ${
+          pressureLevel > 60 ? "border-[#FF3D3D]/50 pressure-vignette" : "border-white/10"
+        }`}
+        style={{
+          aspectRatio: "3/4",
+          background: "linear-gradient(180deg, #0A1B10 0%, #153820 40%, #1B4A2A 100%)",
+          boxShadow: "inset 0 0 50px rgba(0,0,0,0.5)",
+        }}
+        onMouseDown={(e)  => handleInputStart(e.clientX, e.clientY)}
+        onMouseMove={(e)  => handleInputMove(e.clientX, e.clientY)}
+        onMouseUp={handleInputEnd}
+        onMouseLeave={handleInputEnd}
+        onTouchStart={(e) => handleInputStart(e.touches[0].clientX, e.touches[0].clientY)}
+        onTouchMove={(e)  => handleInputMove(e.touches[0].clientX, e.touches[0].clientY)}
+        onTouchEnd={handleInputEnd}
+      >
+        {/* Field markings */}
+        <div className="absolute bottom-0 left-[20%] right-[20%] top-[40%] border-x-2 border-t-2 border-white/20 rounded-t-lg" />
+        <div className="absolute bottom-[20%] left-1/2 -translate-x-1/2 w-3 h-3 bg-white/40 rounded-full" />
+        <div className="absolute top-[40%] left-1/2 -translate-x-1/2 w-[40%] h-[15%] border-b-2 border-white/20 rounded-b-full" />
+
+        {/* Goal */}
+        <div className={`absolute left-[20%] right-[20%] top-[10%] h-[15%] border-4 border-b-0 border-white flex flex-col shadow-[0_10px_30px_rgba(0,0,0,0.5)] z-10 ${lastResult === "goal" ? "netBounce" : ""}`}
+          style={{ animation: lastResult === "goal" ? "netBounce 0.5s ease" : "none" }}>
+          <div
+            className="w-full h-full opacity-20"
+            style={{ backgroundImage: "url(\"data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSI4IiBoZWlnaHQ9IjgiPgo8cmVjdCB3aWR0aD0iOCIgaGVpZ2h0PSI4IiBmaWxsPSJub25lIiAvPgo8cGF0aCBkPSJNMCAwTDggOFpNOCAwTDAgOFoiIHN0cm9rZT0iI2ZmZiIgc3Ryb2tlLXdpZHRoPSIxIiAvPjwvc3ZnPg==\")" }}
+          />
+        </div>
+
+        {/* GK */}
+        <div
+          className="absolute top-[20%] h-[12%] w-[16%] flex items-center justify-center z-20 transition-all duration-300 ease-out"
+          style={{ left: `${gkPos}%`, transform: "translate(-50%, -50%)" }}
+        >
+          <div className={`text-4xl filter drop-shadow-xl transition-transform ${phase === "result" && lastResult === "save" ? "scale-125" : ""}`}>🧤</div>
+        </div>
+
+        {/* Aim line */}
+        {phase === "aiming" && (
+          <svg className="absolute inset-0 w-full h-full pointer-events-none z-10" style={{ filter: "drop-shadow(0 0 4px rgba(255,215,0,0.8))" }}>
+            <defs>
+              <linearGradient id="grad" x1="0%" y1="100%" x2="0%" y2="0%">
+                <stop offset="0%"   stopColor="rgba(255,215,0,0)" />
+                <stop offset="100%" stopColor="rgba(255,215,0,1)" />
+              </linearGradient>
+            </defs>
+            <line x1="50%" y1="85%" x2={`${currentAim.x}%`} y2={`${100 - currentAim.y}%`} stroke="url(#grad)" strokeWidth="3" strokeDasharray="6 4" />
+            <circle cx={`${currentAim.x}%`} cy={`${100 - currentAim.y}%`} r="12" fill="none" stroke="#FFD700" strokeWidth="2" />
+            <circle cx={`${currentAim.x}%`} cy={`${100 - currentAim.y}%`} r="2"  fill="#FFD700" />
+          </svg>
+        )}
+
+        {/* Ball */}
+        <div
+          className="absolute z-30 flex items-center justify-center"
+          style={{
+            left:      `${ballPos.x}%`,
+            bottom:    `${ballPos.y}%`,
+            transform: `translate(-50%, 50%) scale(${ballPos.scale})`,
+            transition: phase === "shooting" ? "all 0.45s cubic-bezier(0.1,0.8,0.3,1)" : phase === "idle" ? "none" : "all 0.1s",
+          }}
+        >
+          <div className={`text-5xl filter drop-shadow-2xl ${phase === "shooting" ? "animate-spin" : ""}`}>⚽</div>
+        </div>
+
+        {/* Prompt */}
+        {phase === "idle" && shots > 0 && (
+          <div className="absolute inset-0 flex flex-col items-center justify-center pointer-events-none z-40 bg-black/20">
+            <div className="animate-bounce text-4xl mb-2 text-white/80">👆</div>
+            <div className="font-bebas text-2xl text-white/80 tracking-widest drop-shadow-md">SWIPE UP TO SHOOT</div>
+          </div>
+        )}
+
+        {/* Result flash */}
+        {phase === "result" && lastResult && (
+          <div
+            className={`absolute inset-0 flex items-center justify-center z-50 ${lastResult === "goal" ? "bg-[#00FF87]/20" : "bg-[#FF3D3D]/20"}`}
+            style={{ animation: "fadeIn 0.2s ease" }}
+          >
+            <div
+              className={`font-bebas text-7xl transform -rotate-12 ${lastResult === "goal" ? "text-[#00FF87]" : "text-[#FF3D3D]"}`}
+              style={{ textShadow: `0 10px 30px rgba(0,0,0,0.5), 0 0 20px ${lastResult === "goal" ? "#00FF87" : "#FF3D3D"}` }}
+            >
+              {lastResult === "goal" ? "GOAL!" : lastResult === "save" ? "SAVED!" : "MISS!"}
+            </div>
+          </div>
+        )}
+
+        {/* Game Over */}
+        {(phase === "gameover" || phase === "processing") && (
+          <div className="absolute inset-0 bg-black/80 backdrop-blur-sm z-50 flex flex-col items-center justify-center p-6 text-center" style={{ animation: "fadeIn 0.3s ease" }}>
+            <div className="font-bebas text-5xl text-[#C9A227] mb-2">
+              {score >= 4 ? "🏆 CLINICAL!" : score >= 2 ? "⚽ GOOD FORM!" : "😤 KEEP TRAINING!"}
+            </div>
+            <div className="text-gray-300 mb-6 font-rajdhani text-lg">
+              Converted {score} of 5 shots{" "}
+              {!isChallenge && <span className="text-[#00FF87]">+{score * 10} Points</span>}
+            </div>
+            <button
+              disabled={phase === "processing"}
+              onClick={triggerCompletion}
+              className="w-full py-4 bg-gradient-to-r from-[#1A3C6E] to-[#2E5FA3] rounded-xl font-bebas text-2xl tracking-widest text-white active:scale-95 transition-transform shadow-[0_10px_20px_rgba(26,60,110,0.4)] disabled:opacity-50"
+            >
+              {phase === "processing" ? "PROCESSING..." : isChallenge ? "SUBMIT MATCH SCORE" : "COLLECT & PLAY AGAIN"}
+            </button>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// ─── SCREEN: THE LAB ──────────────────────────────────────────────────────────
+function LabScreen({ addPoints }) {
+  const [triviaAnswer,   setTriviaAnswer]   = useState(null);
+  const [triviaComplete, setTriviaComplete] = useState(false);
+
+  const handleTrivia = (idx, correct) => {
+    if (triviaAnswer !== null) return;
+    vibrate(30);
+    setTriviaAnswer(idx);
+    if (idx === correct) {
+      addPoints(15);
+      setTimeout(() => setTriviaComplete(true), 1000);
+    }
+  };
+
+  const options  = ["Antibiotic", "Fast Pain Relief", "Vitamin Supp", "Antacid"];
+  const correct  = 1;
+
+  return (
+    <div className="p-4 max-w-md mx-auto w-full pb-24" style={{ animation: "fadeIn 0.3s ease" }}>
+      <h1 className="font-bebas text-4xl tracking-widest text-white mb-1">THE LAB</h1>
+      <p className="text-xs text-gray-400 mb-6">AI Match Probabilities & Clinical Knowledge</p>
+
+      <h3 className="font-rajdhani font-bold text-[#C9A227] tracking-widest mb-3 flex justify-between">
+        <span>NAPA TRIVIA</span>
+        <span className="text-[#00FF87]">+15 PTS</span>
+      </h3>
+      <Card className="mb-8">
+        {!triviaComplete ? (
+          <div>
+            <div className="text-sm font-semibold mb-4 text-white leading-relaxed">
+              What is the primary action of Napa Rapid?
+            </div>
+            <div className="space-y-2">
+              {options.map((opt, i) => {
+                const isSelected  = triviaAnswer === i;
+                const isCorrect   = i === correct;
+                const showCorrect = triviaAnswer !== null && isCorrect;
+                const showError   = isSelected && !isCorrect;
+
+                return (
+                  <button
+                    key={i} onClick={() => handleTrivia(i, correct)} disabled={triviaAnswer !== null}
+                    className={`w-full text-left p-3 rounded-lg text-sm font-semibold transition-all flex items-center justify-between ${
+                      showCorrect ? "bg-[#00FF87]/20 border border-[#00FF87] text-[#00FF87]"
+                        : showError ? "bg-[#FF3D3D]/20 border border-[#FF3D3D] text-[#FF3D3D]"
+                        : "bg-white/5 border border-white/10 text-gray-300 hover:bg-white/10"
+                    }`}
+                  >
+                    <span>{opt}</span>
+                    {showCorrect && <span className="text-lg">✓</span>}
+                    {showError   && <span className="text-lg">✕</span>}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        ) : (
+          <div className="text-center py-6" style={{ animation: "fadeIn 0.4s ease" }}>
+            <div className="text-5xl mb-3">🎓</div>
+            <div className="font-bebas text-3xl text-[#00FF87] tracking-wide">KNOWLEDGE BOOSTED</div>
+            <div className="text-gray-400 text-xs mt-2">+15 Points Added to your total</div>
+          </div>
+        )}
+      </Card>
+    </div>
+  );
+}
+
+// ─── SCREEN: CABINET ─────────────────────────────────────────────────────────
+function CabinetScreen({ points }) {
+  return (
+    <div className="p-4 max-w-md mx-auto w-full pb-24" style={{ animation: "fadeIn 0.3s ease" }}>
+      <h1 className="font-bebas text-4xl tracking-widest text-white mb-1">CABINET</h1>
+      <p className="text-xs text-gray-400 mb-6">Your rewards & professional milestones</p>
+
+      <Card className="mb-6 bg-gradient-to-br from-[#1A3C6E]/40 to-[#C9A227]/10 border-[#C9A227]/30">
+        <div className="flex items-center gap-4">
+          <div className="text-5xl drop-shadow-[0_0_15px_rgba(201,162,39,0.5)]">🏅</div>
+          <div>
+            <div className="text-[10px] text-[#C9A227] font-bold tracking-widest">CURRENT RANK</div>
+            <div className="font-bebas text-3xl text-[#FFD700] leading-none my-1">NAPA ROOKIE</div>
+            <div className="text-xs text-gray-300">{points.toLocaleString()} PTS Total</div>
+          </div>
+        </div>
+      </Card>
+    </div>
+  );
+}
+
+// ─── ROOT APP ─────────────────────────────────────────────────────────────────
+export default function App() {
+  const [user,           setUser]           = useState(null);
+  const [profile,        setProfile]        = useState(undefined); // undefined = loading, null = needs registration
+  const [allUsers,       setAllUsers]       = useState([]);
+  const [allChallenges,  setAllChallenges]  = useState([]);
+  const [activeTab,      setActiveTab]      = useState("HOME");
+  const [pressureLevel,  setPressureLevel]  = useState(0);
+  const [napaBoostActive,setNapaBoostActive]= useState(false);
+  const [challengeCtx,   setChallengeCtx]   = useState(null);
+
+  // Show config warning if Firebase isn't set up
+  if (!configReady) {
+    return (
+      <>
+        <Head><title>NAPA CUP</title></Head>
+        <MissingConfigScreen />
+      </>
+    );
+  }
+
+  // 1. Auth
+  useEffect(() => {
+    signInAnonymously(auth).catch(console.error);
+    return onAuthStateChanged(auth, setUser);
+  }, []);
+
+  // 2. Profile
+  useEffect(() => {
+    if (!user) return;
+    return onSnapshot(
+      doc(db, "artifacts", APP_ID, "public", "data", "users", user.uid),
+      (snap) => setProfile(snap.exists() ? snap.data() : null),
+      console.error
+    );
+  }, [user]);
+
+  // 3. Arena data
+  useEffect(() => {
+    if (!user || !profile) return;
+    const unsubUsers = onSnapshot(
+      collection(db, "artifacts", APP_ID, "public", "data", "users"),
+      (snap) => setAllUsers(snap.docs.map((d) => ({ id: d.id, ...d.data() }))),
+      console.error
+    );
+    const unsubChall = onSnapshot(
+      collection(db, "artifacts", APP_ID, "public", "data", "challenges"),
+      (snap) => setAllChallenges(snap.docs.map((d) => ({ id: d.id, ...d.data() }))),
+      console.error
+    );
+    return () => { unsubUsers(); unsubChall(); };
+  }, [user, profile]);
+
+  // Auto-navigate to Field when a challenge starts
+  useEffect(() => {
+    if (challengeCtx) setActiveTab("FIELD");
+  }, [challengeCtx]);
+
+  // Points helper
+  const addPoints = async (amount) => {
+    if (!user || !profile) return;
+    await updateDoc(doc(db, "artifacts", APP_ID, "public", "data", "users", user.uid), {
+      points: (profile.points || 0) + amount,
+    });
+  };
+
+  // Challenge completion logic
+  const handleChallengeCompletion = async (score) => {
+    if (!challengeCtx) return;
+
+    if (challengeCtx.mode === "create") {
+      await addDoc(collection(db, "artifacts", APP_ID, "public", "data", "challenges"), {
+        challengerId:    user.uid,
+        challengerName:  profile.name,
+        targetId:        challengeCtx.targetUser.uid,
+        targetName:      challengeCtx.targetUser.name,
+        bet:             challengeCtx.bet,
+        status:          "pending",
+        challengerScore: score,
+        timestamp:       Date.now(),
+      });
+      await addPoints(-challengeCtx.bet);
+
+    } else if (challengeCtx.mode === "respond") {
+      const c = challengeCtx.challenge;
+      let winnerId = null;
+      let tie      = false;
+
+      if      (score > c.challengerScore) winnerId = user.uid;
+      else if (score < c.challengerScore) winnerId = c.challengerId;
+      else                                tie      = true;
+
+      await addPoints(-c.bet);
+
+      await updateDoc(doc(db, "artifacts", APP_ID, "public", "data", "challenges", c.id), {
+        status:      "completed",
+        targetScore: score,
+        winnerId:    tie ? "tie" : winnerId,
+      });
+
+      const chalRef  = doc(db, "artifacts", APP_ID, "public", "data", "users", c.challengerId);
+      const chalSnap = await getDoc(chalRef);
+
+      if (winnerId === user.uid) {
+        await addPoints(c.bet * 2);
+      } else if (tie) {
+        await addPoints(c.bet); // refund self
+        if (chalSnap.exists()) await updateDoc(chalRef, { points: chalSnap.data().points + c.bet });
+      } else if (winnerId === c.challengerId) {
+        if (chalSnap.exists()) await updateDoc(chalRef, { points: chalSnap.data().points + c.bet * 2 });
+      }
+    }
+
+    setChallengeCtx(null);
+    setActiveTab("ARENA");
+  };
+
+  const cancelChallenge = () => {
+    setChallengeCtx(null);
+    setActiveTab("ARENA");
+  };
+
+  // Render gating
+  if (profile === undefined) return <><Head><title>NAPA CUP</title></Head><LoadingScreen /></>;
+  if (profile === null)      return <><Head><title>NAPA CUP</title></Head><RegisterScreen user={user} /></>;
+
+  return (
+    <>
+      <Head>
+        <title>NAPA CUP</title>
+        <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+        <meta name="theme-color" content="#07111F" />
+      </Head>
+
+      <div className="min-h-screen bg-[#07111F] text-white flex flex-col relative font-sans">
+        {/* Header */}
+        <div className="sticky top-0 z-50 bg-[#0A1628]/90 backdrop-blur-lg border-b border-white/10 px-5 py-3 flex justify-between items-center shadow-lg">
+          <div className="flex items-center gap-2">
+            <div className="w-8 h-8 rounded-full bg-gradient-to-br from-[#1A3C6E] to-[#C9A227] flex items-center justify-center text-sm shadow-inner">⚽</div>
+            <div>
+              <div className="font-bebas text-lg leading-none text-[#C9A227] tracking-wider">NAPA CUP</div>
+              <div className="text-[9px] text-gray-400 tracking-widest font-bold">KNOCKOUT STAGE</div>
+            </div>
+          </div>
+          <div className="flex items-center gap-3">
+            {napaBoostActive && <span className="animate-bounce drop-shadow-[0_0_8px_#00FF87]">💊</span>}
+            <div className="text-right">
+              <div className="font-bebas text-2xl leading-none text-white">{(profile.points || 0).toLocaleString()}</div>
+              <div className="text-[9px] text-[#00FF87] tracking-widest font-bold">PTS</div>
+            </div>
+          </div>
+        </div>
+
+        {/* Background gradient */}
+        <div className="flex-1 overflow-x-hidden relative">
+          <div className="absolute inset-0 bg-[radial-gradient(circle_at_top_right,rgba(201,162,39,0.05),transparent_40%),radial-gradient(circle_at_bottom_left,rgba(0,255,135,0.03),transparent_40%)] pointer-events-none" />
+
+          {activeTab === "HOME"    && <HomeScreen    {...{ profile, addPoints, pressureLevel, setPressureLevel, napaBoostActive, setNapaBoostActive }} />}
+          {activeTab === "FIELD"   && <FieldScreen   {...{ addPoints, pressureLevel, setPressureLevel, napaBoostActive, challengeCtx, handleChallengeCompletion, cancelChallenge }} />}
+          {activeTab === "LAB"     && <LabScreen     addPoints={addPoints} />}
+          {activeTab === "ARENA"   && <ArenaScreen   {...{ user, profile, allUsers, allChallenges, setChallengeCtx }} />}
+          {activeTab === "CABINET" && <CabinetScreen points={profile.points} />}
+        </div>
+
+        {/* Bottom Nav */}
+        <div className="fixed bottom-0 left-0 right-0 z-50 px-4 pb-6 pt-2 bg-gradient-to-t from-[#07111F] via-[#07111F]/90 to-transparent pointer-events-none">
+          <div className="max-w-md mx-auto bg-black/40 backdrop-blur-xl border border-white/10 rounded-2xl flex justify-between items-center p-2 shadow-2xl pointer-events-auto">
+            {NAV.map((tab) => {
+              const isActive   = activeTab === tab.id;
+              const isDisabled = challengeCtx && tab.id !== "FIELD";
+              const hasBadge   = tab.id === "ARENA" && allChallenges.some((c) => c.targetId === user.uid && c.status === "pending");
+
+              return (
+                <button
+                  key={tab.id} disabled={isDisabled}
+                  onClick={() => { vibrate(15); setActiveTab(tab.id); }}
+                  className={`relative flex flex-col items-center justify-center w-16 h-14 rounded-xl transition-all duration-300 ${isActive ? "bg-white/10" : "hover:bg-white/5"} ${isDisabled ? "opacity-30" : ""}`}
+                >
+                  <span className={`text-xl transition-transform duration-300 ${isActive ? "scale-125 mb-1 filter drop-shadow-[0_0_8px_rgba(201,162,39,0.8)]" : "scale-100 opacity-60"}`}>
+                    {tab.icon}
+                  </span>
+                  <span className={`text-[9px] font-bold font-rajdhani tracking-wider transition-all duration-300 absolute bottom-1.5 ${isActive ? "opacity-100 text-[#C9A227]" : "opacity-0 translate-y-2 text-gray-400"}`}>
+                    {tab.label}
+                  </span>
+                  {hasBadge && <div className="absolute top-2 right-2 w-2 h-2 bg-[#FF3D3D] rounded-full animate-pulse" />}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      </div>
+    </>
+  );
+}
